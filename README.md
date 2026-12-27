@@ -1,24 +1,150 @@
 # QNatPortMapper
 
-QNatPortMapper is a small Qt library that asks a router to forward incoming
-TCP connections or UDP datagrams to a local port. It discovers the external
-address and port, renews the mapping while your application needs it and
-requests removal when you are done.
+QNatPortMapper brings automatic TCP and UDP port forwarding to Qt applications.
+It asks a compatible router for a temporary forwarding rule, reports the
+external address and port, and keeps the rule alive until you release it.
 
-For example, a file transfer application listens on `192.168.1.20:5000`.
-The router might assign `203.0.113.7:42000`. The application can give that
-second address to a peer, and the router forwards incoming connections to
-the original listener. The user needs no manual forwarding rule if the
-router supports and permits temporary mappings.
+Imagine a user clicks **Host game**. Their game server starts on
+`192.168.1.20:27015`. The router assigns `203.0.113.7:42000` and forwards
+incoming UDP packets to the server. The game displays the assigned address
+for guests to join. When the user ends the game, the application asks the
+router to remove the rule. No manual forwarding rule is needed.
 
-Typical uses include direct file transfers (such as SOCKS5 Bytestreams),
-gathering candidate addresses for ICE, and hosting a multiplayer game.
-Your application owns the sockets, exchanges addresses with peers and
-checks connectivity. QNatPortMapper handles the conversation with the router.
+The same API works for a desktop application sharing a project, a headless
+server accepting TCP connections, or a control panel managing several
+services on the same machine. You supply a local IP address, a port number
+and a transport protocol. The service can use Qt sockets, native sockets or
+another networking library.
 
-The library uses C++17, Qt Core and Qt Network (Qt 5.12+ or Qt 6). It runs
-asynchronously on the Qt event loop with no worker threads or external
-port mapping libraries.
+## Features
+
+- One asynchronous API for PCP, NAT-PMP and UPnP IGD.
+- Automatic gateway selection on supported systems, with explicit gateway
+  and protocol overrides.
+- Multiple independent mappings per mapper, each with its own signals,
+  assigned endpoint and lifetime.
+- Automatic renewal, notification when the external address or port changes,
+  and best-effort removal on cancellation or destruction.
+- C++17 and Qt Core and Network (Qt 5.12+ or Qt 6). No GUI, worker threads
+  or external port mapping libraries required.
+
+## Add to a Qt project
+
+Include the sources in your project and link the CMake object target
+directly into the executable or library that will use it.
+
+```cmake
+add_subdirectory(3rdparty/QNatPortMapper)
+target_link_libraries(myapp PRIVATE QNatPortMapper::QNatPortMapper)
+```
+
+If both Qt versions are installed, set `QT_DEFAULT_MAJOR_VERSION` to
+`5` or `6` before adding the subdirectory.
+
+## Quick start
+
+Start the service first and obtain permission to expose it. Use the actual
+LAN address of the machine running the service. A wildcard like `0.0.0.0`
+does not identify which interface to use. Keep the Qt event loop running
+and the mapper alive for as long as you need the mapping.
+
+### TCP service on a known port
+
+This example requests external port 8443 for a service already listening
+on local TCP port 443. Replace the address and ports with your own.
+The application can call this function even if it has no access to the
+service's socket object.
+
+```cpp
+#include <natportmapper.h>
+#include <QDebug>
+
+NatPortMapping *exposeService(NatPortMapper &mapper)
+{
+    const QHostAddress local(QStringLiteral("192.168.1.20"));
+    auto lease = mapper.map(QAbstractSocket::TcpSocket, 8443, 443, local,
+                            QStringLiteral("Project server"));
+    QObject::connect(lease, &NatPortMapping::mapped, lease, [lease] {
+        qInfo() << "Connect to" << lease->externalAddress()
+                << lease->externalPort() << "via" << lease->method();
+    });
+    QObject::connect(lease, &NatPortMapping::error, lease, [] {
+        qWarning() << "Mapping unavailable or lost";
+    });
+    return lease;
+}
+```
+
+The arguments to `map()` are the transport, preferred **external** port,
+actual **local** port, local address and a description. The router may
+assign a different port. Always read the result from the lease.
+
+### UDP game server on a dynamically allocated port
+
+When the operating system chooses the local port, read it from the bound
+socket. Pass zero as the preferred external port to accept any available
+port. UPnP tries the local port first in that case.
+
+```cpp
+#include <natportmapper.h>
+#include <QDebug>
+#include <QUdpSocket>
+
+NatPortMapping *hostGame(QUdpSocket &socket, const QHostAddress &local)
+{
+    if (!socket.bind(local, 0)) {
+        qWarning() << socket.errorString();
+        return nullptr;
+    }
+    auto mapper = new NatPortMapper(&socket);
+    auto lease = mapper->map(QAbstractSocket::UdpSocket, 0, socket.localPort(),
+                             local, QStringLiteral("Game server"));
+    QObject::connect(lease, &NatPortMapping::mapped, lease, [lease] {
+        qInfo() << "Join game at" << lease->externalAddress() << lease->externalPort();
+    });
+    QObject::connect(lease, &NatPortMapping::error, lease, [] {
+        qWarning() << "Router mapping failed. LAN play is still available.";
+    });
+    QObject::connect(&socket, &QUdpSocket::stateChanged, lease,
+                     [lease](QAbstractSocket::SocketState state) {
+        if (state == QAbstractSocket::UnconnectedState)
+            lease->unmap();
+    });
+    return lease;
+}
+```
+
+Here the socket owns the mapper. Closing the socket cancels the mapping
+even if the socket object stays alive. For services using both TCP and UDP,
+request a separate mapping for each transport, even on the same port number.
+
+## Lifetime and cleanup
+
+`map()` returns a QObject owned by the mapper. The request starts on the
+next event loop turn, so connect signals immediately.
+
+| Signal | Application action |
+| --- | --- |
+| `mapped()` | Read `externalAddress()` and `externalPort()`. Refresh the displayed address if it changes during renewal. |
+| `error()` | Stop using the previous external address. The request or renewal failed. Call `map()` again for a new attempt. |
+| `unmapped()` | Local cancellation is complete. Router deletion is best effort. |
+
+- **While active**, the library requests 120 seconds and schedules renewal
+  roughly halfway through the granted lifetime. It rejects permanent leases
+  and grants longer than 120 seconds and attempts to revoke them.
+- **When finished**, call `lease->unmap()`. This also cancels a pending
+  request. In particular, call it when closing a TCP listener without
+  destroying its mapper. The library receives an address and port, so it
+  cannot detect a call to `QTcpServer::close()` by itself.
+- **On destruction**, deleting the lease or its mapper requests cleanup by
+  default. Keep the event loop running long enough for UPnP deletion.
+  With a long-lived mapper, use `deleteLater()` on discarded leases to
+  reclaim their objects.
+- **After a crash**, renewals stop. A router honoring the granted lifetime
+  expires the rule within 120 seconds of the last successful grant.
+- **After a network change**, recreate mappings for the new interface.
+  Automatically selected gateways are checked at renewal. There is no
+  background monitor for router announcements.
 
 ## Router support
 
@@ -37,120 +163,23 @@ On desktop Linux and Windows, `NatPortMapper::gatewayFor(local)` looks up
 the default router for the interface that owns a private IPv4 address.
 It returns a null address if no suitable gateway is found. For other
 platforms or IPv6 PCP, set a trusted on-link gateway explicitly.
-Never take the gateway address from a remote peer.
+Use only a trusted router address from local configuration.
 
-## Add to a Qt project
-
-Include the sources in your project and link the CMake object target
-directly into the executable or library that will use it.
-
-```cmake
-add_subdirectory(3rdparty/QNatPortMapper)
-target_link_libraries(myapp PRIVATE QNatPortMapper::QNatPortMapper)
-```
-
-If both Qt versions are installed, set `QT_DEFAULT_MAJOR_VERSION` to
-`5` or `6` before adding the subdirectory.
-
-## Map a listening TCP port
-
-Ask for user consent before exposing a service. Bind the listener to a
-specific interface address, such as the computer's LAN address. A wildcard
-like `0.0.0.0` does not identify which router to contact.
+To specify a router or force a single protocol, configure the mapper
+before calling `map()`. Changes apply only to subsequent requests.
 
 ```cpp
-#include <natportmapper.h>
-#include <QDebug>
-#include <QTcpServer>
-#include <QUdpSocket>
-
-NatPortMapping *forwardTcp(QTcpServer *server)
-{
-    // The caller has already called listen() on a specific local address.
-    auto mapper = new NatPortMapper(server);
-    auto lease = mapper->map(QAbstractSocket::TcpSocket, 0, server->serverPort(),
-                             server->serverAddress(), QStringLiteral("File transfer"));
-    QObject::connect(lease, &NatPortMapping::mapped, lease, [lease] {
-        qInfo() << "Assigned endpoint" << lease->externalAddress()
-                << lease->externalPort() << "via" << lease->method();
-    });
-    QObject::connect(lease, &NatPortMapping::error, lease, [] {
-        qWarning() << "Mapping unavailable or lost";
-    });
-    return lease;
-}
+NatPortMapper mapper;
+mapper.setGateway(QHostAddress(QStringLiteral("192.168.1.1")));
+mapper.setMethod(NatPortMapping::Pcp);
 ```
-
-The arguments to `map()` are the transport, preferred **external** port,
-actual **local** port, local address and a description. Pass zero for the
-external port to accept any available port. UPnP tries the local port first
-in that case. Always use the returned endpoint, even when you requested a
-particular port.
-
-## Map a UDP port
-
-Bind a UDP socket first. TCP and UDP require separate mappings even when
-they use the same port number. This example also cancels the lease if the
-socket closes while its QObject stays alive.
-
-```cpp
-NatPortMapping *forwardUdp(QUdpSocket *socket)
-{
-    auto mapper = new NatPortMapper(socket);
-    auto lease = mapper->map(QAbstractSocket::UdpSocket, 0, socket->localPort(),
-                             socket->localAddress(), QStringLiteral("Game session"));
-    QObject::connect(socket, &QUdpSocket::stateChanged, lease,
-                     [lease](QAbstractSocket::SocketState state) {
-        if (state == QAbstractSocket::UnconnectedState)
-            lease->unmap();
-    });
-    return lease; // Connect mapped() and error() as in the TCP example.
-}
-```
-
-A single mapper can also own multiple leases. To override discovery or
-select one protocol, configure it **before** calling `map()`. These settings
-apply to subsequent requests only.
-
-```cpp
-mapper->setGateway(QHostAddress(QStringLiteral("192.168.1.1")));
-mapper->setMethod(NatPortMapping::Pcp);
-```
-
-## Lifetime and cleanup
-
-`map()` returns a QObject owned by the mapper. The request starts on the
-next event loop turn, so connect signals immediately.
-
-| Signal | Application action |
-| --- | --- |
-| `mapped()` | Read `externalAddress()` and `externalPort()`. Update peers if the endpoint changes during renewal. |
-| `error()` | Stop advertising the endpoint. The request or renewal failed. Call `map()` again for a new attempt. |
-| `unmapped()` | Local cancellation is complete. Router deletion is best effort. |
-
-- **While active**, the library requests 120 seconds and schedules renewal
-  roughly halfway through the granted lifetime. It rejects permanent leases
-  and grants longer than 120 seconds and attempts to revoke them.
-- **When finished**, call `lease->unmap()`. This also cancels a pending
-  request. In particular, call it when closing a TCP listener that will
-  outlive the transfer. The library receives an address and port, so it
-  cannot detect a call to `QTcpServer::close()` by itself.
-- **On destruction**, deleting the lease or its mapper requests cleanup by
-  default. Keep the event loop running long enough for UPnP deletion.
-  With a long-lived mapper, use `deleteLater()` on discarded leases to
-  reclaim their objects.
-- **After a crash**, renewals stop. A router honoring the granted lifetime
-  expires the rule within 120 seconds of the last successful grant.
-- **After a network change**, recreate mappings for the new interface.
-  Automatically selected gateways are checked at renewal. There is no
-  background monitor for router announcements.
 
 ## Limits and troubleshooting
 
 - A successful mapping describes the selected router. A second NAT,
   carrier-grade NAT or a firewall may still block incoming traffic.
-  Test reachability from another network and keep a relay fallback where
-  available. The library does not change host firewall rules or relay data.
+  Test reachability from another network.
+  The library does not change host firewall rules or relay data.
 - For discovery failures, check that the local address belongs to the
   intended interface and that the router allows a supported protocol.
   Use `setMethod()` to try `Pcp`, `NatPmp` or `Upnp` individually.
