@@ -1,0 +1,16 @@
+name: Qt port mapping
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        qt: [5, 6]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build ${{ matrix.qt == 5 && 'qtbase5-dev' || 'qt6-base-dev' }}
+      - run: cmake -S . -B build -G Ninja -DQT_DEFAULT_MAJOR_VERSION=${{ matrix.qt }}
+      - run: cmake --build build
+      - run: ctest --test-dir build --output-on-failure
