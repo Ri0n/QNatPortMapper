@@ -8,7 +8,7 @@
 #include <QtEndian>
 
 namespace {
-constexpr quint32 Lease = 120;
+constexpr quint32 Lease = IgdClient::LeaseSeconds;
 constexpr int PcpMap = 1;
 
 QByteArray wireAddress(const QHostAddress &ip)
@@ -68,12 +68,12 @@ public:
                 }
             }
             if (igd)
-                return fail();
+                return fail(true);
             if (attempts >= (method == Pcp ? 2 : 3))
                 return fallback();
             send();
         });
-        connect(&expiry, &QTimer::timeout, this, &Private::fail);
+        connect(&expiry, &QTimer::timeout, this, [this] { fail(); });
     }
 
     void start()
@@ -159,9 +159,9 @@ public:
         timer.start(5000);
         igd = new IgdClient(this);
         igd->discover(local, gateway, internal, suggested ? suggested : internal,
-                      transport == QAbstractSocket::TcpSocket, label, [this](QHostAddress ip, quint16 assigned) {
+                      transport == QAbstractSocket::TcpSocket, label, [this](QHostAddress ip, quint16 assigned, quint32 duration) {
             if (!closed)
-                accept(ip, assigned, Lease);
+                accept(ip, assigned, duration);
         });
     }
 
@@ -213,14 +213,20 @@ public:
     void accept(const QHostAddress &ip, quint16 assigned, quint32 lifetime)
     {
         if (!valid(ip) || ip.isLoopback() || !assigned || !lifetime)
-            return fail();
+            return fail(true);
+        // A gateway can grant a longer lease than requested. Never renew
+        // such a mapping. Try to revoke it immediately, even on initial setup.
+        if (lifetime > Lease) {
+            external = ip;
+            port = assigned;
+            return fail(true);
+        }
         const bool changed = !established || ip != external || assigned != port;
         established = true;
         awaiting = false;
         external = ip;
         port = assigned;
-        // Limit timer arithmetic even when the router grants a very long lease.
-        const int ms = int(qMin(lifetime, quint32(86400))) * 1000;
+        const int ms = int(lifetime) * 1000;
         expiry.start(ms);
         timer.start(ms / 2 + QRandomGenerator::global()->bounded(ms / 8));
         if (changed)
@@ -235,7 +241,13 @@ public:
         if (igd) {
             if (remove)
                 igd->remove();
-            delete igd;
+            // A SOAP reply can synchronously trigger cancellation.
+            const auto sockets = igd->findChildren<QAbstractSocket *>();
+            for (auto socket : sockets) {
+                socket->disconnect();
+                socket->abort();
+            }
+            igd->deleteLater();
             igd = nullptr;
         } else if (remove && (asked || established) && udp.state() == QAbstractSocket::BoundState) {
             udp.writeDatagram(packet(0), gateway, serverPort);
@@ -244,11 +256,11 @@ public:
         udp.close();
     }
 
-    void fail()
+    void fail(bool revoke = false)
     {
         if (closed)
             return;
-        stop(false);
+        stop(revoke);
         emit q->error();
     }
 };

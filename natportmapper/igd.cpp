@@ -220,7 +220,8 @@ void IgdClient::add()
     const auto args = keyFields(external, protocol)
         + QStringLiteral("<NewInternalPort>%1</NewInternalPort><NewInternalClient>%2</NewInternalClient>"
                          "<NewEnabled>1</NewEnabled><NewPortMappingDescription>%3</NewPortMappingDescription>"
-                         "<NewLeaseDuration>120</NewLeaseDuration>").arg(internal).arg(local.toString(), description);
+                         "<NewLeaseDuration>%4</NewLeaseDuration>")
+              .arg(internal).arg(local.toString(), description, QString::number(LeaseSeconds));
     request("AddPortMapping", args, [this](const QByteArray &xml) {
         const auto error = field(xml, "errorCode");
         if (error == "718" && !active && conflicts++ < 2) {
@@ -228,9 +229,23 @@ void IgdClient::add()
             return add();
         }
         // In particular, never turn a finite lease into a permanent rule (725).
-        active = error.isEmpty() && !field(xml, "AddPortMappingResponse").isNull();
-        auto callback = result;
-        callback(address, active ? external : 0);
+        if (!error.isEmpty() || field(xml, "AddPortMappingResponse").isNull()) {
+            auto callback = result;
+            return callback(address, 0, 0);
+        }
+        // Some IGDs silently replace the requested duration with zero.
+        // Only publish a verified lease that belongs to this client.
+        active = true;
+        request("GetSpecificPortMappingEntry", keyFields(external, protocol), [this](const QByteArray &entry) {
+            const auto client = field(entry, "NewInternalClient");
+            const auto port = field(entry, "NewInternalPort");
+            if ((!client.isEmpty() && QHostAddress(client) != local)
+                || (!port.isEmpty() && port.toUInt() != internal))
+                active = false; // Never delete a different client's rule.
+            const auto duration = field(entry, "NewLeaseDuration").toUInt();
+            auto callback = result;
+            callback(address, active && !client.isEmpty() && !port.isEmpty() ? external : 0, duration);
+        });
     });
 }
 

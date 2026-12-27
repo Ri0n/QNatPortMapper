@@ -7,7 +7,8 @@
 class QUdpSocket;
 class IgdClient : public QObject {
 public:
-    using Result = std::function<void(QHostAddress, quint16)>;
+    static constexpr quint32 LeaseSeconds = 120;
+    using Result = std::function<void(QHostAddress, quint16, quint32)>;
     explicit IgdClient(QObject *parent) : QObject(parent) {}
     void discover(const QHostAddress &local, const QHostAddress &gateway, quint16 internal, quint16 external,
                   bool tcp, const QString &description, Result callback);

@@ -30,6 +30,10 @@ for terminal failure. mapped() reports initial success and endpoint changes.
 The router may choose another port. unmap() cancels locally and sends a
 best-effort deletion. Keep the event loop running for UPnP deletion.
 Destruction requests cleanup by default. Only finite leases are requested.
+The requested lifetime is 120 seconds. The client checks the granted lifetime
+(including UPnP GetSpecificPortMappingEntry), rejects permanent or longer
+leases and attempts to revoke them. After a crash, renewal stops. Expiration
+depends on the gateway honoring its reported lifetime.
 
 Automatic selection tries PCP MAP, NAT-PMP, then UPnP IGD on IPv4. Discovery
 has a bounded retry budget for interactive clients. Explicit denials stop
